@@ -2392,8 +2392,28 @@ async function gerarPdf() {
     centro(pg, tipo, fonte, t, 55.5, u0.y + dy, preto);
   };
 
+  // As unidades de um item ficam EM SEQUÊNCIA (pedido do Vitor 01/12: CX23-A, CX23-B e só depois a CX24).
+  // Numa página com item de qtde > 1, a -A fica no lugar; as outras unidades e os itens que estavam ABAIXO
+  // dele na página saem como cópia do quadro, nessa ordem, em páginas logo depois. plano[p] = quadros a copiar.
+  const plano = {}, movidos = new Set();
+  const lidosPag = {};
+  itensLidos.filter(it => it.sec['LADO DE ABERTURA'] && it.unidades.length).forEach(it => (lidosPag[it.pagina] = lidosPag[it.pagina] || []).push(it));
+  for (const p of Object.keys(lidosPag).map(Number)) {
+    const L = lidosPag[p].sort((a, b) => b.sec['LADO DE ABERTURA'].y - a.sec['LADO DE ABERTURA'].y);
+    const f = L.findIndex(m => m.unidades.length > 1);
+    if (f < 0) continue;
+    const q = [];
+    L.forEach((m, j) => {
+      if (j < f) return;
+      if (j > f) movidos.add(m);
+      const subs = m.unidades.length > 1 ? itens.filter(x => x.mae === m).sort((a, b) => a.k - b.k) : [itens.find(x => x.id === m.id) || m];
+      subs.forEach(it => { if (j > f || it.k) q.push({ m, it }); });
+    });
+    plano[p] = q;
+  }
   itens.forEach(it => {
     if (it.mae && it.k) return; // -B, -C...: saem nas cópias do quadro, logo depois da página do item
+    if (movidos.has(it.mae || it)) return; // estava abaixo de um item com qtde > 1: sai copiado depois das unidades dele
     const pg = paginas[it.pagina];
     if (it.mae) { // -A: fica no lugar do item; as linhas de medida das outras unidades somem
       const m = it.mae, u0 = m.unidades[0], uB = m.unidades[m.unidades.length - 1];
@@ -2415,28 +2435,30 @@ async function gerarPdf() {
   const K = { doc, fonte, negrito, azul, branco, preto, hoje, centro, marcarX };
   // 3b) esquadrias separadas por unidade (qtde > 1): a -A fica no lugar do item; -B, -C... saem como
   //     cópia fiel do quadro do item (do PDF pristino), em páginas logo depois da página do item.
-  const porPag = {};
-  multi.forEach(m => (porPag[m.pagina] = porPag[m.pagina] || []).push(m));
   let aposAss = 0; // páginas que entraram depois da página da assinatura
-  for (const p of Object.keys(porPag).map(Number)) {
-    const maes = porPag[p].sort((a, b) => b.sec['LADO DE ABERTURA'].y - a.sec['LADO DE ABERTURA'].y);
+  for (const p of Object.keys(plano).map(Number)) {
     const src = moldeDoc.getPage(p), { width: PW, height: PH } = src.getSize();
     let ins = doc.getPages().indexOf(paginas[p]) + 1, pgC = null, cursor = 0;
-    for (const m of maes) {
+    const recortes = new Map();
+    for (const { m, it } of plano[p]) {
       const lado = m.sec['LADO DE ABERTURA'], u0 = m.unidades[0], uB = m.unidades[m.unidades.length - 1];
-      const SEP = 16, topoRel = lado.y + 73, rowB0 = u0.y - 8.9, rowBL = uB.y - 8.9;
-      const pA = await doc.embedPage(src, { left: 0, right: PW, bottom: rowB0 - 1, top: topoRel });   // quadro até a 1ª linha
-      const pS = await doc.embedPage(src, { left: 0, right: PW, bottom: rowBL - SEP, top: rowBL + 1 }); // separador do item
-      const h = topoRel - rowB0 + SEP;
-      for (const it of itens.filter(x => x.mae === m && x.k).sort((a, b) => a.k - b.k)) {
-        if (!pgC || cursor - h < 36) { pgC = doc.insertPage(ins++, [PW, PH]); cursor = PH - 28; if (assinatura && p === assinatura.pagina) aposAss++; }
-        const dy = cursor - topoRel;
-        pgC.drawPage(pA, { x: 0, y: rowB0 - 1 + dy });
-        pgC.drawPage(pS, { x: 0, y: rowB0 - SEP + dy });
-        trocarTipo(pgC, m, it.tipo, dy);
-        pintar(pgC, m, it.id, [{ un: u0, u: 0 }], dy);
-        cursor -= h;
+      const SEP = 16, topoRel = lado.y + 78, rowB0 = u0.y - 8.9, rowBL = uB.y - 8.9;
+      if (!recortes.has(m)) recortes.set(m, {
+        pA: await doc.embedPage(src, { left: 0, right: PW, bottom: rowB0 - 1, top: topoRel }),   // quadro até a 1ª linha
+        pS: await doc.embedPage(src, { left: 0, right: PW, bottom: rowBL - SEP, top: rowBL + 1 }) // separador do item
+      });
+      if (movidos.has(m) && !recortes.get(m).apagado) { // tira o quadro original da página (ele vai na sequência)
+        paginas[p].drawRectangle({ x: 6, y: rowBL - SEP, width: 584, height: topoRel - (rowBL - SEP), color: branco });
+        recortes.get(m).apagado = true;
       }
+      const { pA, pS } = recortes.get(m), h = topoRel - rowB0 + SEP;
+      if (!pgC || cursor - h < 36) { pgC = doc.insertPage(ins++, [PW, PH]); cursor = PH - 28; if (assinatura && p === assinatura.pagina) aposAss++; }
+      const dy = cursor - topoRel;
+      pgC.drawPage(pA, { x: 0, y: rowB0 - 1 + dy });
+      pgC.drawPage(pS, { x: 0, y: rowB0 - SEP + dy });
+      if (it.mae) trocarTipo(pgC, m, it.tipo, dy);
+      pintar(pgC, m, it.id, [{ un: u0, u: 0 }], dy);
+      cursor -= h;
     }
   }
   if (assinatura) { at = doc.getPages().indexOf(paginas[assinatura.pagina]) + 1 + aposAss; }
