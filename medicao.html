@@ -251,7 +251,11 @@
   #ordemAjuda { font-size: 13px; color: var(--muted); padding: 11px 14px 4px; }
   #ordemLista { flex: 1; overflow: auto; padding: 8px 10px 20px; }
   .ordRow { display: flex; align-items: center; gap: 8px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 8px 10px 4px; margin: 7px 4px; box-shadow: var(--shadow); }
-  .ordRow.dragging { box-shadow: var(--shadow-lg); opacity: .96; border-color: var(--brand); }
+  .ordRow { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: pan-y; transition: transform .12s, box-shadow .12s; }
+  .ordRow img { -webkit-user-drag: none; pointer-events: none; }
+  .ordRow.segurando { transform: scale(.985); background: var(--tint); }
+  .ordRow.dragging { box-shadow: var(--shadow-lg); opacity: .96; border-color: var(--brand); transform: scale(1.02); position: relative; z-index: 2; }
+  #ordemLista.arrastando { overflow: hidden; }
   .ordRow .alca { font-size: 22px; color: var(--soft); cursor: grab; padding: 0 2px; touch-action: none; }
   .ordRow .num { font-size: 13px; font-weight: 800; color: var(--brand); min-width: 22px; text-align: center; }
   .ordRow .txt { flex: 1; font-size: 14px; min-width: 0; }
@@ -445,7 +449,7 @@
 <!-- Ordenar as esquadrias antes de mostrar o caderno -->
 <div id="ordem">
   <div id="ordemTopo"><span>Ordem de medição</span><button id="ordemOk" class="ok">Usar esta ordem ▶</button></div>
-  <div id="ordemAjuda">Arraste pela alça ⠿ (ou use ▲▼) para deixar as esquadrias na ordem em que você vai medir. O caderno aparece nesta ordem.</div>
+  <div id="ordemAjuda">Segure o dedo em cima da esquadria e arraste para cima ou para baixo (ou use ▲▼) para deixar as esquadrias na ordem em que você vai medir. O caderno aparece nesta ordem.</div>
   <div id="ordemLista"></div>
 </div>
 
@@ -1452,7 +1456,9 @@ function moverOrdem(id, d) {
   const k = ordemIds.indexOf(id), j = k + d;
   if (k < 0 || j < 0 || j >= ordemIds.length) return;
   [ordemIds[k], ordemIds[j]] = [ordemIds[j], ordemIds[k]];
+  const topo = $('ordemLista').scrollTop;
   montarListaOrdem();
+  $('ordemLista').scrollTop = topo;
 }
 $('ordemOk').onclick = () => {
   const byId = {}; itens.forEach(it => byId[it.id] = it);
@@ -1462,17 +1468,22 @@ $('ordemOk').onclick = () => {
   desenharTudo();
   desenharCroquis();
 };
-// Arrastar pela alça ⠿ (dedo ou caneta), com rolagem automática ao chegar perto das bordas.
+// Arrastar a esquadria: segurar o dedo em qualquer lugar da linha (~0,35 s) e arrastar.
+// Deslizar sem segurar continua rolando a lista normalmente; tocar ▲▼ continua funcionando.
+// Pela alça ⠿ (ou com mouse) o arraste começa na hora. Rola sozinha perto das bordas.
 (() => {
   const lista = $('ordemLista');
+  const SEGURAR_MS = 350, TOLERANCIA = 10;
   let dragEl = null, ultimaY = 0, timer = null;
+  let espera = null; // { row, id, x, y, t }
   // reinsere o item arrastado conforme a posição vertical do ponteiro
   function reposiciona(clientY) {
     if (!dragEl) return;
     const outras = [...lista.querySelectorAll('.ordRow:not(.dragging)')];
     let antes = null;
     for (const r of outras) { const b = r.getBoundingClientRect(); if (clientY < b.top + b.height / 2) { antes = r; break; } }
-    if (antes) lista.insertBefore(dragEl, antes); else lista.appendChild(dragEl);
+    if (antes) { if (dragEl.nextElementSibling !== antes) lista.insertBefore(dragEl, antes); }
+    else if (lista.lastElementChild !== dragEl) lista.appendChild(dragEl);
   }
   // enquanto arrastando perto do topo/base, rola a lista sozinha ("empurra" a página)
   function autoScroll() {
@@ -1487,28 +1498,61 @@ $('ordemOk').onclick = () => {
       if (lista.scrollTop !== antes) reposiciona(ultimaY);
     }
   }
-  lista.addEventListener('pointerdown', e => {
-    const alca = e.target.closest('.alca'); if (!alca) return;
-    const row = alca.closest('.ordRow'); if (!row) return;
-    e.preventDefault();
-    dragEl = row; ultimaY = e.clientY;
+  function cancelaEspera() {
+    if (!espera) return;
+    clearTimeout(espera.t);
+    espera.row.classList.remove('segurando');
+    espera = null;
+  }
+  function comecaArraste(row, pointerId, y) {
+    cancelaEspera();
+    dragEl = row; ultimaY = y;
     row.classList.add('dragging');
-    try { row.setPointerCapture(e.pointerId); } catch (x) { }
+    lista.classList.add('arrastando');
+    try { row.setPointerCapture(pointerId); } catch (x) { }
+    try { if (navigator.vibrate) navigator.vibrate(25); } catch (x) { }
     if (!timer) timer = setInterval(autoScroll, 16);
+  }
+  lista.addEventListener('pointerdown', e => {
+    if (dragEl || espera) return;
+    if (e.button && e.button !== 0) return;
+    const row = e.target.closest('.ordRow'); if (!row) return;
+    if (e.target.closest('button')) return; // ▲▼ continuam sendo toque normal
+    if (e.target.closest('.alca') || e.pointerType === 'mouse') {
+      e.preventDefault();
+      comecaArraste(row, e.pointerId, e.clientY);
+      return;
+    }
+    // dedo/caneta: só vira arraste se segurar parado
+    row.classList.add('segurando');
+    espera = { row, id: e.pointerId, x: e.clientX, y: e.clientY,
+      t: setTimeout(() => { const w = espera; if (w) comecaArraste(w.row, w.id, w.y); }, SEGURAR_MS) };
   });
   lista.addEventListener('pointermove', e => {
+    if (espera && e.pointerId === espera.id) {
+      if (Math.abs(e.clientX - espera.x) > TOLERANCIA || Math.abs(e.clientY - espera.y) > TOLERANCIA) cancelaEspera(); // é rolagem
+      return;
+    }
     if (!dragEl) return;
     e.preventDefault();
     ultimaY = e.clientY;
     reposiciona(e.clientY);
   });
+  // Com o arraste ligado, impede o navegador de rolar a lista com o mesmo dedo.
+  lista.addEventListener('touchmove', e => { if (dragEl) e.preventDefault(); }, { passive: false });
+  // Segurar o dedo não abre menu de imagem/texto.
+  lista.addEventListener('contextmenu', e => { if (e.target.closest('.ordRow')) e.preventDefault(); });
   const fim = () => {
+    cancelaEspera();
     if (timer) { clearInterval(timer); timer = null; }
     if (!dragEl) return;
     dragEl.classList.remove('dragging');
+    lista.classList.remove('arrastando');
     ordemIds = [...lista.querySelectorAll('.ordRow')].map(r => +r.dataset.id);
     dragEl = null;
+    const topo = lista.scrollTop;
     montarListaOrdem();
+    lista.scrollTop = topo;
   };
   lista.addEventListener('pointerup', fim);
   lista.addEventListener('pointercancel', fim);
