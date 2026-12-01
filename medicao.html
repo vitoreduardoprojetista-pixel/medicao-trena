@@ -1131,6 +1131,17 @@ function adicionarMedida(mm) {
   desenharCampo(ativo.i, ativo.u, ativo.c);
   desenharBarra();
   if (navigator.vibrate) navigator.vibrate(80);
+  // 4ª leitura na LARGURA: o foco pula sozinho para a ALTURA da mesma esquadria/unidade.
+  const alt = ativo.c.replace(/L$/, 'H');
+  if (alt !== ativo.c && medidas[k].length >= MAX_MEDIDAS && campos().some(x => x[0] === alt)) {
+    const { i, u } = ativo;
+    setTimeout(() => {
+      if (!ativo || ativo.i !== i || ativo.u !== u || ativo.c === alt) return; // usuário já trocou de campo
+      ativar(i, u, alt);
+      status('4 medidas de largura feitas. Agora meça a altura.');
+      if (navigator.vibrate) navigator.vibrate([80, 60, 80]);
+    }, 600);
+  }
 }
 
 function proximo() {
