@@ -733,6 +733,7 @@ let obs = {};             // i -> texto
 let flags = {};           // i -> { fid: true | "valor" }
 let escopo = null;        // 'es' | 'cm' | 'ambos'
 let anexos = [];          // [{ tipo: 'foto'|'desenho', data: dataURL }] -> páginas no fim do PDF
+let itensLidos = [];      // itens como estão no caderno (antes de separar as unidades) — geometria do PDF
 let ordemIds = [];        // ordem de exibição das esquadrias (lista de it.id), escolhida pelo usuário
 let extras = [];          // itens incluídos pelo usuário: [{ id, data, base, campos }] -> páginas no fim do PDF; flags em flags[id]
 let assin = {};           // assinaturas feitas no celular: { cli, med } = PNG (dataURL) recortado, + data
@@ -886,9 +887,10 @@ async function abrirPdf(file) {
   pdfBytes = new Uint8Array(await file.arrayBuffer());
   croquiCache = {};
   const est = await lerEstrutura(pdfBytes);
-  pdfDoc = est.pdf; itens = est.itens; obra = est.obra; assinatura = est.assinatura;
+  pdfDoc = est.pdf; itensLidos = est.itens; itens = separarUnidades(est.itens); obra = est.obra; assinatura = est.assinatura;
   medidas = {}; obs = {}; flags = {}; escopo = null; anexos = []; ordemIds = []; extras = []; assin = {}; ativo = null;
   carregarSalvo();
+  migrarUnidades();
   aplicarOrdemSalva();
   // Template em branco por O.S.: na 1ª vez guarda o PDF aberto; depois sempre gera a partir dele
   // (mesmo que o Vitor abra uma cópia já preenchida, o preenchimento sai limpo, sem dobrar).
@@ -905,12 +907,59 @@ async function abrirPdf(file) {
   else { desenharTudo(); desenharCroquis(); }
 }
 
-// Aplica a ordem salva (lista de it.id) ao array itens; acrescenta no fim o que faltar.
+// Pedido do Vitor (01/12): esquadria com quantidade > 1 vira esquadrias separadas, uma por unidade:
+// CX03 (qtde 2) -> CX03-A e CX03-B, cada uma com qtde 1, com medidas, flags e OBS próprias, e no
+// caderno cada uma sai num quadro completo (cópia fiel do quadro do item). A "-A" usa o id do item
+// (dados antigos continuam valendo); as outras usam id + '#2', '#3'... (mesmo id das flags por unidade).
+const LETRA = k => k < 26 ? String.fromCharCode(65 + k) : 'Z' + (k - 25);
+// Sufixos das unidades: -A, -B... pulando o que já existe no caderno (ex.: o V639 já tem uma CX03-A
+// diferente, então a CX03 com qtde 2 vira CX03-B e CX03-C).
+function tiposDasUnidades(base, n, usados) {
+  const r = [];
+  for (let k = 0; r.length < n && k < 200; k++) { const t = base + '-' + LETRA(k); if (!usados.has(t)) { r.push(t); usados.add(t); } }
+  return r;
+}
+function separarUnidades(lista) {
+  const out = [], usados = new Set(lista.map(it => it.tipo));
+  for (const it of lista) {
+    const n = it.unidades.length;
+    if (n < 2) { out.push(it); continue; }
+    const tipos = tiposDasUnidades(it.tipo, n, usados);
+    for (let k = 0; k < n; k++) out.push({ ...it, id: idFlags(it.id, k), tipo: tipos[k], qtde: 1, unidades: [it.unidades[k]], mae: it, k });
+  }
+  return out;
+}
+// Tipo de cada unidade de um item adicional / esquadria de obra nova com qtde > 1 (ADC-01-A, CX01-A...).
+function tiposUnidadesExtra(ex) {
+  const k0 = extras.indexOf(ex), c = ex.campos || {}, base = c.tipo || tipoPadrao(Math.max(0, k0));
+  const usados = new Set([...itensLidos.map(it => it.tipo), ...extras.filter(o => o !== ex).map((o, j) => (o.campos && o.campos.tipo) || tipoPadrao(extras.indexOf(o)))]);
+  return { base, tipos: tiposDasUnidades(base, MODO === 'orc' ? 1 : qtdeExtra(ex), usados) };
+}
+// medidas salvas antes da separação ("id-k-campo") passam para a esquadria da unidade ("id#k+1-0-campo")
+function migrarUnidades() {
+  let mudou = false;
+  for (const it of itens) {
+    if (!it.mae || !it.k) continue;
+    for (const [c] of CAMPOS_TODOS) {
+      const velha = `${it.mae.id}-${it.k}-${c}`, nova = `${it.id}-0-${c}`;
+      if (medidas[velha] && !medidas[nova]) { medidas[nova] = medidas[velha]; mudou = true; }
+      if (medidas[velha]) { delete medidas[velha]; mudou = true; }
+    }
+  }
+  if (mudou) salvar();
+}
+const idDaLista = v => /^\d+$/.test(String(v)) ? +v : String(v); // ids do caderno: número (ou "N#k" das unidades)
+// Aplica a ordem salva (lista de it.id) ao array itens; acrescenta no fim o que faltar
+// (uma unidade nova entra logo depois das irmãs).
 function aplicarOrdemSalva() {
   if (!ordemIds || !ordemIds.length) { ordemIds = itens.map(it => it.id); return; }
   const byId = {}; itens.forEach(it => byId[it.id] = it);
   const novo = ordemIds.map(id => byId[id]).filter(Boolean);
-  itens.forEach(it => { if (!ordemIds.includes(it.id)) novo.push(it); });
+  itens.forEach(it => {
+    if (ordemIds.includes(it.id)) return;
+    const j = it.mae ? novo.map(o => o.mae === it.mae).lastIndexOf(true) : -1;
+    if (j >= 0) novo.splice(j + 1, 0, it); else novo.push(it);
+  });
   itens = novo;
   ordemIds = itens.map(it => it.id);
 }
@@ -1160,17 +1209,18 @@ function wizRender() {
   const id0 = ex ? ex.id : itens[wiz.i].id, idf = idFlags(id0, wiz.u);
   const f = flags[idf] = flags[idf] || {};
   if (nU > 1) {
-    $('wizQual').textContent = nomeAlvo + ' · unidade ' + (wiz.u + 1) + ' de ' + nU;
+    const { tipos: tiposU } = tiposUnidadesExtra(ex);
+    $('wizQual').textContent = tiposU[wiz.u] + ' · ' + nomeAlvo + ' (unidade ' + (wiz.u + 1) + ' de ' + nU + ')';
     let ub = '';
-    for (let u = 0; u < nU; u++) ub += `<button data-un="${u}" class="${u === wiz.u ? 'on' : ''}">Un. ${u + 1}${temFlags(idFlags(id0, u)) ? ' ✓' : ''}</button>`;
-    if (wiz.u > 0) ub += `<button class="copiar" id="wizCopiar">📋 Igual à unidade 1</button>`;
+    for (let u = 0; u < nU; u++) ub += `<button data-un="${u}" class="${u === wiz.u ? 'on' : ''}">${licEsc(tiposU[u])}${temFlags(idFlags(id0, u)) ? ' ✓' : ''}</button>`;
+    if (wiz.u > 0) ub += `<button class="copiar" id="wizCopiar">📋 Igual à ${licEsc(tiposU[0])}</button>`;
     $('wizUnid').innerHTML = ub;
     $('wizUnid').querySelectorAll('[data-un]').forEach(b => b.onclick = () => { wiz.u = +b.dataset.un; wiz.s = 0; wizRender(); });
     if (wiz.u > 0) $('wizCopiar').onclick = () => {
       // copia as flags da unidade 1 para esta e já passa para a próxima unidade (ou conclui)
       flags[idf] = JSON.parse(JSON.stringify(flags[id0] || {}));
       salvar();
-      status('Unidade ' + (wiz.u + 1) + ': flags iguais às da unidade 1.');
+      status(tiposU[wiz.u] + ': flags iguais às da ' + tiposU[0] + '.');
       if (wiz.u < nU - 1) { wiz.u++; wiz.s = 0; wizRender(); } else fecharWizard();
     };
   } else $('wizUnid').innerHTML = '';
@@ -1211,13 +1261,13 @@ function wizRender() {
   corpo.querySelectorAll('[data-medir]').forEach(el => el.onclick = () => armarAlv(el.dataset.medir));
   corpo.querySelectorAll('[data-val]').forEach(el => el.onfocus = () => armarAlv(el.dataset.val));
   const ultimoPasso = wiz.s === totalPassos - 1;
-  $('wizProximo').textContent = ultimoPasso ? (wiz.u < nU - 1 ? 'Unidade ' + (wiz.u + 2) + ' ▶' : 'Concluir ✓') : 'Próximo ▶';
+  $('wizProximo').textContent = ultimoPasso ? (wiz.u < nU - 1 ? 'Ir para ' + tiposUnidadesExtra(ex).tipos[wiz.u + 1] + ' ▶' : 'Concluir ✓') : 'Próximo ▶';
   $('wizVoltar').textContent = wiz.s === 0 && !wiz.u ? 'Fechar' : '◀ Voltar';
 }
 const wizAvancar = () => {
   if (!wiz) return;
   if (wiz.s < secoesDoEscopo().length - 1) { wiz.s++; wizRender(); }
-  else if (wiz.u < nUnidadesWiz() - 1) { wiz.u++; wiz.s = 0; wizRender(); status('Agora as flags da unidade ' + (wiz.u + 1) + '.'); } // qtde > 1: próxima unidade
+  else if (wiz.u < nUnidadesWiz() - 1) { wiz.u++; wiz.s = 0; wizRender(); status('Agora as flags da ' + tiposUnidadesExtra(wiz.ex).tipos[wiz.u] + '.'); } // qtde > 1: próxima unidade
   else { fecharWizard(); }   // terminou as flags desta esquadria -> volta à lista
 };
 $('wizProximo').onclick = wizAvancar;
@@ -1524,8 +1574,8 @@ function montarListaOrdem() {
     lista.appendChild(row);
   });
   lista.querySelectorAll('.ordRow').forEach(row => {
-    row.querySelector('[data-up]').onclick = () => moverOrdem(+row.dataset.id, -1);
-    row.querySelector('[data-down]').onclick = () => moverOrdem(+row.dataset.id, +1);
+    row.querySelector('[data-up]').onclick = () => moverOrdem(idDaLista(row.dataset.id), -1);
+    row.querySelector('[data-down]').onclick = () => moverOrdem(idDaLista(row.dataset.id), +1);
   });
 }
 function moverOrdem(id, d) {
@@ -1624,7 +1674,7 @@ $('ordemOk').onclick = () => {
     if (!dragEl) return;
     dragEl.classList.remove('dragging');
     lista.classList.remove('arrastando');
-    ordemIds = [...lista.querySelectorAll('.ordRow')].map(r => +r.dataset.id);
+    ordemIds = [...lista.querySelectorAll('.ordRow')].map(r => idDaLista(r.dataset.id));
     dragEl = null;
     const topo = lista.scrollTop;
     montarListaOrdem();
@@ -2221,7 +2271,8 @@ function desenharCartoesObra(g) {
     const fl = MODO === 'orc' ? [] : flagsResumo(ex.id);
     const nU = MODO === 'orc' ? 1 : qtdeExtra(ex);
     // qtde > 1: resumo das flags de cada unidade
-    const flU = nU > 1 ? Array.from({ length: nU }, (_, u) => { const r = flagsResumo(idFlags(ex.id, u)); return 'Un. ' + (u + 1) + ': ' + (r.length ? r.join(' · ') : '—'); }) : null;
+    const tiposU = nU > 1 ? tiposUnidadesExtra(ex).tipos : [];
+    const flU = nU > 1 ? Array.from({ length: nU }, (_, u) => { const r = flagsResumo(idFlags(ex.id, u)); return tiposU[u] + ': ' + (r.length ? r.join(' · ') : '—'); }) : null;
     const d = document.createElement('div');
     d.className = 'item exCard';
     d.innerHTML = `<div class="exTopo"><span class="exNum">${k + 1}</span>
@@ -2286,49 +2337,70 @@ async function gerarPdf() {
     pg.drawLine({ start: { x: cx - r, y: cy + r }, end: { x: cx + r, y: cy - r }, thickness: 1.4, color: azul });
   };
 
-  itens.forEach((it, i) => {
-    const pg = paginas[it.pagina];
-    // 1) medidas
-    it.unidades.forEach((un, u) => {
+  // Desenha medidas, datas, flags e OBS de uma esquadria. geo = geometria do quadro (linhas, colunas,
+  // seções, OBS); linhas = [{ un, u }] (u = índice da unidade na chave das medidas); dy = deslocamento
+  // vertical (cópias do quadro em outra página).
+  const pintar = (pg, geo, id, linhas, dy) => {
+    for (const { un, u } of linhas) {
       let algum = { cm: false, es: false };
       for (const [c] of CAMPOS_TODOS) {
-        const lista = medidas[chave(i, u, c)] || [];
+        const lista = medidas[`${id}-${u}-${c}`] || [];
         if (!lista.length) continue;
         const m = menor(lista);
         const outras = lista.filter((v, k) => k !== lista.indexOf(m));
-        const cx = it.cols[c];
-        centro(pg, String(m), negrito, 9, cx, un.y + (outras.length ? 2.5 : 0), azul);
-        if (outras.length) centro(pg, outras.join(' / '), fonte, 4.5, cx, un.y - 3.5, cinza);
+        const cx = geo.cols[c];
+        centro(pg, String(m), negrito, 9, cx, un.y + dy + (outras.length ? 2.5 : 0), azul);
+        if (outras.length) centro(pg, outras.join(' / '), fonte, 4.5, cx, un.y + dy - 3.5, cinza);
         algum[c.slice(0, 2)] = true;
       }
       un.datas.forEach((d, k) => {
         if (!(k === 0 ? algum.cm : algum.es)) return;
-        pg.drawRectangle({ x: d.x - 1, y: d.y - 2, width: d.w + 2, height: d.h + 3, color: rgb(1, 1, 1) });
-        centro(pg, hoje, fonte, 7, d.x + d.w / 2, d.y, azul);
+        pg.drawRectangle({ x: d.x - 1, y: d.y + dy - 2, width: d.w + 2, height: d.h + 3, color: rgb(1, 1, 1) });
+        centro(pg, hoje, fonte, 7, d.x + d.w / 2, d.y + dy, azul);
       });
-    });
-    // 2) flags marcadas
-    const f = flags[it.id] || {};
+    }
+    const f = flags[id] || {};
     for (const fid of Object.keys(f)) {
       if (!f[fid]) continue;
       const sec = FLAG_SEC[fid]; if (!sec) continue;
-      const anc = it.sec[sec.h]; if (!anc) continue;
+      const anc = geo.sec[sec.h]; if (!anc) continue;
       if (sec.tipo === 'valor') {
         const off = ALV_OFF[fid]; if (!off) continue;
-        centro(pg, String(f[fid]), negrito, 9, anc.x + off[0], anc.y + off[1], azul);
+        centro(pg, String(f[fid]), negrito, 9, anc.x + off[0], anc.y + off[1] + dy, azul);
       } else {
         const off = CAIXA_OFF[fid]; if (!off) continue;
-        marcarX(pg, anc.x + off[1], anc.y + off[2]);
+        marcarX(pg, anc.x + off[1], anc.y + off[2] + dy);
       }
     }
-    // 3) OBS
-    if (obs[it.id] && it.obsPos) {
-      const txt = obs[it.id].replace(/\s+/g, ' ').slice(0, 140);
-      const dir = 577, meio = (it.obsPos.x + dir) / 2, larguraMax = dir - it.obsPos.x;
+    if (obs[id] && geo.obsPos) {
+      const txt = obs[id].replace(/\s+/g, ' ').slice(0, 140);
+      const dir = 577, meio = (geo.obsPos.x + dir) / 2, larguraMax = dir - geo.obsPos.x;
       let tam = 9;
       while (tam > 5 && negrito.widthOfTextAtSize(txt, tam) > larguraMax) tam -= 0.5;
-      centro(pg, txt, negrito, tam, meio, it.obsPos.y, azul);
+      centro(pg, txt, negrito, tam, meio, geo.obsPos.y + dy, azul);
     }
+  };
+  // Esquadria separada por unidade: troca o TIPO (CX03 -> CX03-A) e a QTDE (-> 1) na linha do previsto
+  // e no eco do tipo da linha de medida (retângulo branco por célula, sem tocar nas bordas da tabela).
+  const trocarTipo = (pg, mae, tipo, dy) => {
+    const u0 = mae.unidades[0], prevY = u0.y + 19.8 + dy;
+    const limpa = (x1, x2, y) => pg.drawRectangle({ x: x1, y: y - 3, width: x2 - x1, height: 11, color: branco });
+    limpa(33, 78, prevY); limpa(88, 108, prevY); limpa(33, 78, u0.y + dy);
+    let t = 8; while (t > 5 && fonte.widthOfTextAtSize(tipo, t) > 44) t -= 0.25;
+    centro(pg, tipo, fonte, t, 55.5, prevY, preto);
+    centro(pg, '1', fonte, 8, 98, prevY, preto);
+    centro(pg, tipo, fonte, t, 55.5, u0.y + dy, preto);
+  };
+
+  itens.forEach(it => {
+    if (it.mae && it.k) return; // -B, -C...: saem nas cópias do quadro, logo depois da página do item
+    const pg = paginas[it.pagina];
+    if (it.mae) { // -A: fica no lugar do item; as linhas de medida das outras unidades somem
+      const m = it.mae, u0 = m.unidades[0], uB = m.unidades[m.unidades.length - 1];
+      pg.drawRectangle({ x: 6, y: uB.y - 8.9 - 0.6, width: 584, height: (u0.y - 8.9 - 0.9) - (uB.y - 8.9 - 0.6), color: branco });
+      trocarTipo(pg, m, it.tipo, 0);
+    }
+    pintar(pg, it, it.id, it.unidades.map((un, u) => ({ un, u })), 0);
   });
 
   // 4) itens extras no formato do caderno (carimbo de um item real, uma linha de medida por unidade) e
@@ -2338,30 +2410,42 @@ async function gerarPdf() {
   const base = paginas[0] ? paginas[0].getSize() : { width: 595, height: 842 };
   const at0 = assinatura ? assinatura.pagina + 1 : doc.getPageCount();
   let at = at0;
-  const multi = itens.filter(it => it.unidades.length > 1 && it.sec['LADO DE ABERTURA'] && it.obsPos);
+  const multi = itensLidos.filter(it => it.unidades.length > 1 && it.sec['LADO DE ABERTURA']);
   const moldeDoc = (prod.length || anexos.length || multi.length) ? await PDFDocument.load(pdfBytes) : null; // molde pristino
   const K = { doc, fonte, negrito, azul, branco, preto, hoje, centro, marcarX };
-  // 3b) flags por unidade (qtde > 1): folhas só com o quadro de flags, logo depois da página do item
-  //     (unidade 1 fica no quadro normal). Itens da mesma página saem juntos, de cima para baixo.
+  // 3b) esquadrias separadas por unidade (qtde > 1): a -A fica no lugar do item; -B, -C... saem como
+  //     cópia fiel do quadro do item (do PDF pristino), em páginas logo depois da página do item.
   const porPag = {};
-  multi.forEach(it => (porPag[it.pagina] = porPag[it.pagina] || []).push(it));
-  let aposAss = 0; // folhas que entraram depois da página da assinatura
+  multi.forEach(m => (porPag[m.pagina] = porPag[m.pagina] || []).push(m));
+  let aposAss = 0; // páginas que entraram depois da página da assinatura
   for (const p of Object.keys(porPag).map(Number)) {
-    const lista = porPag[p].sort((a, b) => b.sec['LADO DE ABERTURA'].y - a.sec['LADO DE ABERTURA'].y);
+    const maes = porPag[p].sort((a, b) => b.sec['LADO DE ABERTURA'].y - a.sec['LADO DE ABERTURA'].y);
     const src = moldeDoc.getPage(p), { width: PW, height: PH } = src.getSize();
-    let ins = doc.getPages().indexOf(paginas[p]) + 1;
-    const nf = await folhasFlagsUnidades(K, lista.map(it => ({ srcPg: src, st: it, chave: 'p' + p + '-' + it.sec['LADO DE ABERTURA'].y, id: it.id,
-      tipo: it.tipo, loc: it.loc, desc: it.desc, n: it.unidades.length })), () => doc.insertPage(ins++, [PW, PH]));
-    if (assinatura && p === assinatura.pagina) aposAss += nf;
+    let ins = doc.getPages().indexOf(paginas[p]) + 1, pgC = null, cursor = 0;
+    for (const m of maes) {
+      const lado = m.sec['LADO DE ABERTURA'], u0 = m.unidades[0], uB = m.unidades[m.unidades.length - 1];
+      const SEP = 16, topoRel = lado.y + 73, rowB0 = u0.y - 8.9, rowBL = uB.y - 8.9;
+      const pA = await doc.embedPage(src, { left: 0, right: PW, bottom: rowB0 - 1, top: topoRel });   // quadro até a 1ª linha
+      const pS = await doc.embedPage(src, { left: 0, right: PW, bottom: rowBL - SEP, top: rowBL + 1 }); // separador do item
+      const h = topoRel - rowB0 + SEP;
+      for (const it of itens.filter(x => x.mae === m && x.k).sort((a, b) => a.k - b.k)) {
+        if (!pgC || cursor - h < 36) { pgC = doc.insertPage(ins++, [PW, PH]); cursor = PH - 28; if (assinatura && p === assinatura.pagina) aposAss++; }
+        const dy = cursor - topoRel;
+        pgC.drawPage(pA, { x: 0, y: rowB0 - 1 + dy });
+        pgC.drawPage(pS, { x: 0, y: rowB0 - SEP + dy });
+        trocarTipo(pgC, m, it.tipo, dy);
+        pintar(pgC, m, it.id, [{ un: u0, u: 0 }], dy);
+        cursor -= h;
+      }
+    }
   }
   if (assinatura) { at = doc.getPages().indexOf(paginas[assinatura.pagina]) + 1 + aposAss; }
   const at1 = at; // daqui em diante: o que entrar vai entre a última esquadria e a assinatura
   if (prod.length) {
-    const molde = escolherMolde(itens);
+    const molde = escolherMolde(itensLidos);
     if (molde) {
       const { width: PW, height: PH } = moldeDoc.getPage(molde.pagina).getSize();
-      const nova = () => doc.insertPage(at++, [PW, PH]);
-      await empilharItens(K, moldeDoc.getPage(molde.pagina), molde.slot, prod, nova, null, ganchoUnidades(K, moldeDoc.getPage(molde.pagina), molde.slot, nova));
+      await empilharItens(K, moldeDoc.getPage(molde.pagina), molde.slot, expandirUnidades(prod), () => doc.insertPage(at++, [PW, PH]));
     }
   }
   if (anexos.length) await anexarImagens(doc, fonte, negrito, cinza, base, () => doc.insertPage(at++, [base.width, base.height]));
@@ -2476,8 +2560,7 @@ async function gerarPdfOrcamento(lista) {
     });
   }
   // 3) os itens, no quadro do caderno
-  const novaO = () => out.addPage([PW, PH]);
-  await empilharItens(K, dCar.getPage(molde.pagina), molde.slot, lista, novaO, { pg, cursor: it0top }, ganchoUnidades(K, dCar.getPage(molde.pagina), molde.slot, novaO));
+  await empilharItens(K, dCar.getPage(molde.pagina), molde.slot, expandirUnidades(lista), () => out.addPage([PW, PH]), { pg, cursor: it0top });
   // 4) numeração
   numerarPaginas(out, fonte, branco, preto, T.map(l => l.filter(t => ehNumPag(t.s))), null);
   out.setTitle('Itens para orçamento - ' + (obra.os || '') + ' - ' + (obra.cliente || ''));
@@ -2621,8 +2704,7 @@ async function carimbarExtra(K, pg, slot, ex, idx, n) {
 // (a) o bloco do item até a 1ª linha de medida, (b) a linha de medida e (c) o separador. Cada item sai
 // com UMA LINHA DE MEDIDA POR UNIDADE (qtde 3 = 3 linhas, como o caderno faz); os blocos descem pela
 // página e abrem página nova (novaPagina()) quando não cabem. inicio = { pg, cursor } p/ continuar numa página.
-// depois(ex, e, n) roda após cada item (folhas de flags por unidade); se devolver true, o próximo item começa em página nova.
-async function empilharItens(K, srcPg, st, lista, novaPagina, inicio, depois) {
+async function empilharItens(K, srcPg, st, lista, novaPagina, inicio) {
   const { doc } = K;
   const ladoY = st.sec['LADO DE ABERTURA'].y;
   const uT = st.unidades.reduce((a, u) => (u.y > a.y ? u : a)); // linha de medida de cima
@@ -2662,74 +2744,21 @@ async function empilharItens(K, srcPg, st, lista, novaPagina, inicio, depois) {
     pg.drawPage(pS, { x: 0, y: rowB - SEP - (n - 1) * PASSO + dy + G });
     await carimbarExtra(K, mover(pg, dy), st, ex, e, n);
     cursor -= h;
-    if (depois && await depois(ex, e, n)) pg = null; // as folhas da unidade entraram: o próximo item vem depois delas
   }
   return { pg, cursor, TOPO, BASE };
 }
 
-// Flags por unidade (pedido do Vitor 01/12): para item com qtde > 1, a unidade 1 sai no quadro normal
-// e cada unidade a partir da 2ª sai numa folha separada SÓ com o quadro de flags (recortado do próprio
-// caderno: de LADO DE ABERTURA até antes da OBS), com o tipo/local e "UNIDADE k DE N" no lugar do croqui.
-// lista: [{ srcPg, st (geometria do quadro: sec, obsPos), chave (cache do recorte), id, tipo, loc, desc, n }]
-// Devolve quantas folhas criou.
-async function folhasFlagsUnidades(K, lista, novaPagina) {
-  const { doc, fonte, negrito, azul, branco, preto, centro, marcarX } = K;
-  const cinza = PDFLib.rgb(0.35, 0.35, 0.35);
-  const recortes = new Map();
-  let pg = null, cursor = 0, folhas = 0;
-  for (const e of lista) {
-    const lado = e.st.sec['LADO DE ABERTURA'];
-    if (!lado || !e.st.obsPos || !(e.n > 1)) continue;
-    const tipoT = e.st.sec['TIPO DE TRILHO'] || { y: lado.y - 61 };
-    const topo = lado.y + 10, base = e.st.obsPos.y + 12, hQ = topo - base, TIT = 30, ESP = 14;
-    const { width: PW, height: PH } = e.srcPg.getSize();
-    if (!recortes.has(e.chave)) recortes.set(e.chave, await doc.embedPage(e.srcPg, { left: 0, right: PW, bottom: base, top: topo }));
-    const quadro = recortes.get(e.chave);
-    for (let u = 1; u < e.n; u++) {
-      if (!pg || cursor - TIT - hQ < 36) { pg = novaPagina(); folhas++; cursor = PH - 34; }
-      // título: tipo — local à esquerda; "FLAGS DA UNIDADE k DE N" à direita; descrição embaixo
-      const tit = String(e.tipo || '') + (e.loc ? ' — ' + e.loc : ''), uni = 'FLAGS DA UNIDADE ' + (u + 1) + ' DE ' + e.n;
-      const xU = 571 - negrito.widthOfTextAtSize(uni, 10);
-      let tt = 11; while (tt > 7 && negrito.widthOfTextAtSize(tit, tt) > xU - 25 - 10) tt -= 0.5;
-      pg.drawText(tit, { x: 25, y: cursor - 12, size: tt, font: negrito, color: preto });
-      pg.drawText(uni, { x: xU, y: cursor - 12, size: 10, font: negrito, color: azul });
-      if (e.desc) {
-        let d = String(e.desc).replace(/\s+/g, ' ').trim();
-        while (d.length > 3 && fonte.widthOfTextAtSize(d, 7) > 546) d = d.slice(0, -4) + '…';
-        pg.drawText(d, { x: 25, y: cursor - 23, size: 7, font: fonte, color: cinza });
-      }
-      const dy = cursor - TIT - topo;
-      pg.drawPage(quadro, { x: 0, y: base + dy });
-      // no lugar do croqui (acima do TIPO DE TRILHO): a identificação da unidade, grande
-      const cqX = 10, cqX1 = lado.x - 6, cqYb = tipoT.y + 8 + dy, cqYt = topo + dy;
-      pg.drawRectangle({ x: cqX, y: cqYb, width: cqX1 - cqX, height: cqYt - cqYb, color: branco });
-      const cx = (cqX + cqX1) / 2;
-      centro(pg, 'UNIDADE', negrito, 13, cx, cqYt - 22, azul);
-      centro(pg, (u + 1) + ' / ' + e.n, negrito, 26, cx, cqYt - 50, azul);
-      if (e.tipo) centro(pg, String(e.tipo).slice(0, 18), fonte, 9, cx, cqYt - 64, preto);
-      // flags desta unidade (mesmo esquema do quadro normal)
-      const f = flags[idFlags(e.id, u)] || {};
-      for (const fid of Object.keys(f)) {
-        if (!f[fid]) continue;
-        const fsec = FLAG_SEC[fid]; if (!fsec) continue;
-        const anc = e.st.sec[fsec.h]; if (!anc) continue;
-        if (fsec.tipo === 'valor') { const off = ALV_OFF[fid]; if (off) centro(pg, String(f[fid]), negrito, 9, anc.x + off[0], anc.y + off[1] + dy, azul); }
-        else { const off = CAIXA_OFF[fid]; if (off) marcarX(pg, anc.x + off[1], anc.y + off[2] + dy); }
-      }
-      cursor -= TIT + hQ + ESP;
-    }
-  }
-  return folhas;
-}
-// Gancho p/ empilharItens: depois de cada extra/esquadria nova com qtde > 1, as folhas de flags das outras unidades.
-function ganchoUnidades(K, srcPg, st, novaPagina) {
-  if (MODO === 'orc') return null;
-  return async (ex, e, n) => {
-    const nU = Math.min(n, qtdeExtra(ex));
-    if (nU < 2) return false;
-    const c = ex.campos || {};
-    return (await folhasFlagsUnidades(K, [{ srcPg, st, chave: 'molde', id: ex.id, tipo: c.tipo || tipoPadrao(e), loc: c.loc, desc: [descComLinha(c), detalheTxt(c)].filter(Boolean).join(' — '), n: nU }], novaPagina)) > 0;
-  };
+// Item adicional / esquadria de obra nova com qtde > 1 vira um quadro por unidade (pedido do Vitor 01/12):
+// tipo com sufixo -A, -B..., qtde 1, mesmas medidas e as flags de cada unidade (flags[id + '#k']).
+// O tipo é fixado aqui porque o padrão (ADC-NN / CXNN) depende da posição na lista original.
+function expandirUnidades(lista) {
+  const out = [];
+  lista.forEach(ex => {
+    const c = ex.campos || {}, { base, tipos } = tiposUnidadesExtra(ex);
+    if (tipos.length < 2) { out.push({ ...ex, campos: { ...c, tipo: base } }); return; }
+    tipos.forEach((t, k) => out.push({ ...ex, id: idFlags(ex.id, k), campos: { ...c, tipo: t, qt: '1' } }));
+  });
+  return out;
 }
 
 // Croquis e fotos (anexos) como páginas no fim do caderno.
@@ -2835,7 +2864,7 @@ $('novaOk').onclick = () => {
 function iniciarNovaObra(d) {
   obra = Object.assign({}, d, { nova: true });
   nomeArquivo = (d.os + ' ' + (d.cliente || '')).trim();
-  pdfBytes = null; pdfDoc = null; croquiCache = {}; itens = []; assinatura = null;
+  pdfBytes = null; pdfDoc = null; croquiCache = {}; itens = []; itensLidos = []; assinatura = null;
   medidas = {}; obs = {}; flags = {}; escopo = null; anexos = []; ordemIds = []; extras = []; assin = {}; ativo = null;
   carregarSalvo();
   if (MODO === 'orc') escopo = 'es'; // medição comercial: sempre só esquadrias (sem contramarco)
@@ -3006,8 +3035,7 @@ async function gerarCadernoNovo() {
     if (lin[2]) pg.drawText(hora, { x: lin[2].x, y: em.y, size: lin[2].tam, font: fonte, color: lin[2].cor });
   }
   // 3) as esquadrias, no quadro do caderno, uma linha de medida por unidade
-  const novaC = () => out.addPage([PW, PH]);
-  const fim = await empilharItens(K, dCar.getPage(sp), st, extras, novaC, { pg, cursor: it0top }, ganchoUnidades(K, dCar.getPage(sp), st, novaC));
+  const fim = await empilharItens(K, dCar.getPage(sp), st, expandirUnidades(extras), () => out.addPage([PW, PH]), { pg, cursor: it0top });
   // 4) croquis e fotos logo depois da última esquadria (antes da assinatura, pedido do Vitor 03/11)
   await anexarImagens(out, fonte, negrito, cinza, { width: PW, height: PH });
   // 5) assinatura logo depois do último item (ou numa página nova, se não couber / se vieram anexos)
