@@ -238,6 +238,21 @@
   #configTopo button { font-size: 14px; padding: 8px 14px; }
   #configCorpo { flex: 1; overflow: auto; padding: 14px; }
   /* Painel de opções do caderno */
+  /* Assinaturas (cliente e medidor) no fim do caderno */
+  #assinBar { background: var(--card); border-radius: 14px; padding: 13px; margin-bottom: 12px; display: none; box-shadow: var(--shadow); }
+  #assinBar .tit { font-size: 13px; font-weight: 700; margin-bottom: 9px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+  .assinLinha { display: flex; gap: 8px; }
+  .assinCard { flex: 1; min-width: 0; border: 1px solid var(--line2); border-radius: 12px; background: #fff; padding: 8px; text-align: center; }
+  .assinCard .rot { font-size: 12px; font-weight: 700; color: #374151; margin-bottom: 6px; }
+  .assinCard .vazio { height: 54px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: #9ca3af; border-bottom: 1px solid #9ca3af; margin-bottom: 6px; }
+  .assinCard img { height: 54px; max-width: 100%; object-fit: contain; display: block; margin: 0 auto 6px; border-bottom: 1px solid #9ca3af; }
+  .assinCard button { width: 100%; font-size: 13px; padding: 8px 6px; }
+  .assinCard .rem { margin-top: 6px; background: var(--danger); }
+  #assin { position: fixed; inset: 0; background: var(--bg); z-index: 61; display: none; flex-direction: column; }
+  #assinTopo { background: var(--grad); color: #fff; padding: calc(14px + env(safe-area-inset-top, 0px)) 14px 14px; font-size: 16px; font-weight: 700; }
+  #assinCorpo { flex: 1; overflow: auto; padding: 14px; }
+  #assinCv { width: 100%; aspect-ratio: 3 / 1; background: #fff; border: 1px solid var(--line2); border-radius: 12px; touch-action: none; display: block; }
+  #assinAjuda { font-size: 13px; color: #6b7280; margin: 10px 0; }
   #opcoes { position: fixed; inset: 0; background: var(--bg); z-index: 56; display: none; flex-direction: column; }
   #opcoesTopo { background: var(--grad); color: #fff; padding: calc(14px + env(safe-area-inset-top, 0px)) 14px 14px; display: flex; align-items: center; justify-content: space-between; }
   #opcoesTopo > span { font-size: 16px; font-weight: 700; }
@@ -316,6 +331,11 @@
     <button id="btnDesenhar" class="cl">✏️ Desenhar à mão</button>
   </div>
   <div id="anexosGaleria"></div>
+</div>
+<div id="assinBar">
+  <div class="tit">Assinaturas (fim do caderno)</div>
+  <div class="assinLinha" id="assinCards"></div>
+  <div style="font-size:12px;color:#6b7280;margin-top:6px">Opcional. Se ninguém assinar aqui, o campo sai em branco no PDF para assinar depois, à mão.</div>
 </div>
 <input type="file" id="fotoInput" accept="image/*" capture="environment" multiple>
 <div class="linha" id="acoesFim2" style="display:none">
@@ -451,6 +471,20 @@
   <div id="ordemTopo"><span>Ordem de medição</span><button id="ordemOk" class="ok">Usar esta ordem ▶</button></div>
   <div id="ordemAjuda">Segure o dedo em cima da esquadria e arraste para cima ou para baixo (ou use ▲▼) para deixar as esquadrias na ordem em que você vai medir. O caderno aparece nesta ordem.</div>
   <div id="ordemLista"></div>
+</div>
+
+<!-- Assinatura com o dedo -->
+<div id="assin">
+  <div id="assinTopo"><span id="assinTit">Assinatura</span></div>
+  <div id="assinCorpo">
+    <div id="assinAjuda">Assine com o dedo no quadro branco. Dica: vire o celular de lado para ter mais espaço.</div>
+    <canvas id="assinCv" width="1200" height="400"></canvas>
+    <div class="linha" style="margin-top:12px">
+      <button id="assinLimpar" class="sec">Limpar</button>
+      <button id="assinCancelar" class="sec">Cancelar</button>
+      <button id="assinSalvar" class="ok">Salvar</button>
+    </div>
+  </div>
 </div>
 
 <!-- Opções do caderno (ações menos usadas / destrutivas) -->
@@ -695,6 +729,7 @@ let escopo = null;        // 'es' | 'cm' | 'ambos'
 let anexos = [];          // [{ tipo: 'foto'|'desenho', data: dataURL }] -> páginas no fim do PDF
 let ordemIds = [];        // ordem de exibição das esquadrias (lista de it.id), escolhida pelo usuário
 let extras = [];          // itens incluídos pelo usuário: [{ id, data, base, campos }] -> páginas no fim do PDF; flags em flags[id]
+let assin = {};           // assinaturas feitas no celular: { cli, med } = PNG (dataURL) recortado, + data
 let assinatura = null;    // { pagina, y }: onde fica o bloco de assinatura (fim das esquadrias), p/ inserir os extras antes dele
 let ativo = null;
 const CAMPOS_TODOS = [['cmL', 'Contramarco L'], ['cmH', 'Contramarco H'], ['esL', 'Esquadria L'], ['esH', 'Esquadria H']];
@@ -721,17 +756,17 @@ const NOVA_PREF = MODO === 'orc' ? 'medicao_orc_' : 'medicao_nova_';
 })();
 function chaveObra() { return obra.nova ? NOVA_PREF + obra.os : 'medicao_' + (obra.os || nomeArquivo); }
 function salvar() {
-  try { localStorage.setItem(chaveObra(), JSON.stringify({ medidas, obs, flags, escopo, anexos, ordem: ordemIds, extras, dados: obra.nova ? obra : undefined })); } catch (e) { }
+  try { localStorage.setItem(chaveObra(), JSON.stringify({ medidas, obs, flags, escopo, anexos, ordem: ordemIds, extras, assin, dados: obra.nova ? obra : undefined })); } catch (e) { }
 }
 // Igual a salvar(), mas avisa quando a memória do celular estoura (fotos são pesadas).
 function salvarComAviso() {
-  try { localStorage.setItem(chaveObra(), JSON.stringify({ medidas, obs, flags, escopo, anexos, ordem: ordemIds, extras, dados: obra.nova ? obra : undefined })); return true; }
+  try { localStorage.setItem(chaveObra(), JSON.stringify({ medidas, obs, flags, escopo, anexos, ordem: ordemIds, extras, assin, dados: obra.nova ? obra : undefined })); return true; }
   catch (e) { status('Memória do celular cheia: o anexo entra no PDF agora, mas pode sumir se você fechar o app. Gere o PDF antes de fechar.'); return false; }
 }
 function carregarSalvo() {
   try {
     const s = JSON.parse(localStorage.getItem(chaveObra()) || 'null');
-    if (s) { medidas = s.medidas || {}; obs = s.obs || {}; flags = s.flags || {}; escopo = (s.escopo === 'es' || s.escopo === 'cm') ? s.escopo : null; /* 'Os dois' saiu em 05/11: obra antiga nele pede para escolher de novo */ anexos = s.anexos || []; ordemIds = s.ordem || []; extras = s.extras || []; }
+    if (s) { medidas = s.medidas || {}; obs = s.obs || {}; flags = s.flags || {}; escopo = (s.escopo === 'es' || s.escopo === 'cm') ? s.escopo : null; /* 'Os dois' saiu em 05/11: obra antiga nele pede para escolher de novo */ anexos = s.anexos || []; ordemIds = s.ordem || []; extras = s.extras || []; assin = s.assin || {}; }
   } catch (e) { }
 }
 
@@ -846,7 +881,7 @@ async function abrirPdf(file) {
   croquiCache = {};
   const est = await lerEstrutura(pdfBytes);
   pdfDoc = est.pdf; itens = est.itens; obra = est.obra; assinatura = est.assinatura;
-  medidas = {}; obs = {}; flags = {}; escopo = null; anexos = []; ordemIds = []; extras = []; ativo = null;
+  medidas = {}; obs = {}; flags = {}; escopo = null; anexos = []; ordemIds = []; extras = []; assin = {}; ativo = null;
   carregarSalvo();
   aplicarOrdemSalva();
   // Template em branco por O.S.: na 1ª vez guarda o PDF aberto; depois sempre gera a partir dele
@@ -1069,7 +1104,7 @@ $('btnOpcoes').onclick = () => { $('opcoes').style.display = 'flex'; };
 $('opcoesFechar').onclick = () => { $('opcoes').style.display = 'none'; };
 $('btnZerar').onclick = async () => {
   if (!await confirmar('Apagar todas as medidas, flags, observações, anexos e itens extras desta obra neste celular?', 'Apagar')) return;
-  medidas = {}; obs = {}; flags = {}; anexos = []; extras = []; salvar(); $('opcoes').style.display = 'none'; desenharTudo();
+  medidas = {}; obs = {}; flags = {}; anexos = []; extras = []; assin = {}; salvar(); $('opcoes').style.display = 'none'; desenharTudo();
 };
 $('escopoBar').querySelectorAll('button').forEach(b => b.onclick = () => {
   escopo = b.dataset.escopo; ativo = null; $('barra').style.display = 'none'; salvar(); desenharTudo();
@@ -1594,6 +1629,93 @@ function desenharAnexos() {
   });
   g.querySelectorAll('[data-rem]').forEach(el => el.onclick = () => { anexos.splice(+el.dataset.rem, 1); salvar(); desenharAnexos(); });
   g.querySelectorAll('[data-edt]').forEach(el => el.onclick = () => abrirDesenhoEdicao(+el.dataset.edt));
+  desenharAssin();
+}
+
+// ---------- Assinaturas com o dedo (cliente / medidor) ----------
+// Pedido do Vitor 01/12: deixar o campo de assinatura do fim do caderno aberto para o cliente assinar.
+// O PDF sempre sai com as linhas em branco; quem assinar aqui no celular sai carimbado em cima da linha.
+const ASSIN_ROT = { cli: 'Responsável pela obra (cliente)', med: 'Medidor / empresa' };
+function desenharAssin() {
+  const bar = $('assinBar'); if (!bar) return;
+  bar.style.display = (itens.length || obra.nova) ? 'block' : 'none';
+  $('assinCards').innerHTML = ['cli', 'med'].map(q => {
+    const a = assin[q];
+    return `<div class="assinCard"><div class="rot">${ASSIN_ROT[q]}</div>` +
+      (a ? `<img src="${a.png}" alt="assinatura">` : '<div class="vazio">em branco</div>') +
+      `<button class="${a ? 'sec' : 'cl'}" data-assinar="${q}">✍ ${a ? 'Assinar de novo' : 'Assinar'}</button>` +
+      (a ? `<button class="rem" data-tirar="${q}">Tirar</button>` : '') + '</div>';
+  }).join('');
+  $('assinCards').querySelectorAll('[data-assinar]').forEach(b => b.onclick = () => abrirAssin(b.dataset.assinar));
+  $('assinCards').querySelectorAll('[data-tirar]').forEach(b => b.onclick = () => { delete assin[b.dataset.tirar]; salvar(); desenharAssin(); });
+}
+let assinQuem = null, assinTracos = 0;
+function abrirAssin(q) {
+  assinQuem = q; assinTracos = 0;
+  $('assinTit').textContent = 'Assinatura: ' + ASSIN_ROT[q];
+  const cv = $('assinCv'); cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
+  $('assin').style.display = 'flex';
+}
+(() => {
+  const cv = $('assinCv'), cx = cv.getContext('2d'); let ant = null;
+  const pos = e => { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * cv.width / r.width, y: (e.clientY - r.top) * cv.height / r.height }; };
+  cv.addEventListener('pointerdown', e => { e.preventDefault(); cv.setPointerCapture(e.pointerId); ant = pos(e); assinTracos++;
+    cx.fillStyle = '#0d2a8a'; cx.beginPath(); cx.arc(ant.x, ant.y, 3, 0, 7); cx.fill(); });
+  cv.addEventListener('pointermove', e => { if (!ant) return; e.preventDefault(); const p = pos(e);
+    cx.strokeStyle = '#0d2a8a'; cx.lineWidth = 6; cx.lineCap = cx.lineJoin = 'round';
+    cx.beginPath(); cx.moveTo(ant.x, ant.y); cx.lineTo(p.x, p.y); cx.stroke(); ant = p; });
+  const fim = () => { ant = null; };
+  cv.addEventListener('pointerup', fim); cv.addEventListener('pointercancel', fim);
+  $('assinLimpar').onclick = () => { cx.clearRect(0, 0, cv.width, cv.height); assinTracos = 0; };
+  $('assinCancelar').onclick = () => { $('assin').style.display = 'none'; };
+  $('assinSalvar').onclick = () => {
+    const png = assinTracos ? recortarTinta(cv) : null;
+    if (!png) { dialogo({ tipo: 'avisar', titulo: 'Assinatura em branco', texto: 'Assine no quadro branco ou toque em Cancelar.' }); return; }
+    assin[assinQuem] = { png, data: new Date().toLocaleDateString('pt-BR') };
+    salvarComAviso(); $('assin').style.display = 'none'; desenharAssin();
+  };
+})();
+// PNG só da área com tinta (fundo transparente), para encaixar certinho em cima da linha do PDF.
+function recortarTinta(cv) {
+  const { width: W, height: H } = cv, d = cv.getContext('2d').getImageData(0, 0, W, H).data;
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (d[(y * W + x) * 4 + 3] > 20) {
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  if (x1 < 0) return null;
+  const m = 6; x0 = Math.max(0, x0 - m); y0 = Math.max(0, y0 - m); x1 = Math.min(W - 1, x1 + m); y1 = Math.min(H - 1, y1 + m);
+  const out = document.createElement('canvas'); out.width = x1 - x0 + 1; out.height = y1 - y0 + 1;
+  out.getContext('2d').drawImage(cv, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+  return out.toDataURL('image/png');
+}
+// Carimba as assinaturas feitas no celular em cima das linhas "RESPONSÁVEL PELA OBRA" / empresa do PDF pronto.
+// Procura o bloco no próprio PDF gerado (vale para caderno padrão, obra nova e comercial) e usa o último.
+async function carimbarAssinaturas(bytes) {
+  if (!assin.cli && !assin.med) return bytes;
+  const pdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+  let achou = null;
+  for (let p = pdf.numPages; p >= 1 && !achou; p--) {
+    const tc = await (await pdf.getPage(p)).getTextContent();
+    const r = tc.items.find(it => /RESPONS.?VEL\s+PELA\s+OBRA/i.test(it.str));
+    if (!r) continue;
+    const y = r.transform[5];
+    const outro = tc.items.filter(it => it.str.trim() && Math.abs(it.transform[5] - y) < 2 && it.transform[4] > r.transform[4] + r.width + 40)
+      .sort((a, b) => a.transform[4] - b.transform[4])[0];
+    achou = { pagina: p - 1, y, cli: r.transform[4] + r.width / 2, med: outro ? outro.transform[4] + outro.width / 2 : null };
+  }
+  if (!achou) return bytes;
+  const { PDFDocument, StandardFonts, rgb } = PDFLib;
+  const doc = await PDFDocument.load(bytes), pg = doc.getPage(achou.pagina);
+  const fonte = await doc.embedFont(StandardFonts.Helvetica);
+  const linhaY = achou.y + 14.8; // a linha de assinar fica ~15pt acima do rótulo
+  for (const q of ['cli', 'med']) {
+    const a = assin[q], cx = achou[q]; if (!a || cx == null) continue;
+    const img = await doc.embedPng(a.png);
+    const k = Math.min(190 / img.width, 46 / img.height), w = img.width * k, h = img.height * k;
+    pg.drawImage(img, { x: cx - w / 2, y: linhaY - 4, width: w, height: h });
+    const txt = 'Assinado em ' + a.data, tam = 6.5;
+    pg.drawText(txt, { x: cx - fonte.widthOfTextAtSize(txt, tam) / 2, y: achou.y - 10, size: tam, font: fonte, color: rgb(0.4, 0.4, 0.4) });
+  }
+  return await doc.save();
 }
 
 $('btnFoto').onclick = () => $('fotoInput').click();
@@ -2584,7 +2706,7 @@ function iniciarNovaObra(d) {
   obra = Object.assign({}, d, { nova: true });
   nomeArquivo = (d.os + ' ' + (d.cliente || '')).trim();
   pdfBytes = null; pdfDoc = null; croquiCache = {}; itens = []; assinatura = null;
-  medidas = {}; obs = {}; flags = {}; escopo = null; anexos = []; ordemIds = []; extras = []; ativo = null;
+  medidas = {}; obs = {}; flags = {}; escopo = null; anexos = []; ordemIds = []; extras = []; assin = {}; ativo = null;
   carregarSalvo();
   if (MODO === 'orc') escopo = 'es'; // medição comercial: sempre só esquadrias (sem contramarco)
   const l = listaNovas().filter(o => o.os !== d.os); l.unshift(Object.assign({}, d, { em: Date.now() })); gravarJson(NOVA_LISTA, l);
@@ -2831,7 +2953,7 @@ $('btnGerar').onclick = async () => {
       btn.disabled = true; btn.textContent = 'Montando o caderno…';
       status('Montando o caderno da obra nova...');
       nome = `${base} - ${MODO === 'orc' ? 'MEDIÇÃO COMERCIAL' : 'CADERNO DE MEDIÇÃO'}.pdf`;
-      bytes = await gerarCadernoNovo();
+      bytes = await carimbarAssinaturas(await gerarCadernoNovo());
     } else {
       const label = escopo === 'cm' ? 'CONTRAMARCO' : escopo === 'es' ? 'ESQUADRIAS' : 'MEDIÇÃO';
       const ekey = 'etapa_' + (obra.os || nomeArquivo) + '_' + (escopo || 'ambos');
@@ -2843,7 +2965,7 @@ $('btnGerar').onclick = async () => {
       gravarJson(ekey, n);
       btn.disabled = true; btn.textContent = 'Gerando PDF…';
       status('Gerando PDF...');
-      bytes = await gerarPdf();
+      bytes = await carimbarAssinaturas(await gerarPdf());
       nome = `${base} - ${label} ETAPA ${String(n).padStart(2, '0')}.pdf`;
       // itens adicionais "para orçamento": PDF separado, para o setor de orçamentos
       const itOrc = extras.filter(ex => ex.finalidade === 'orc');
