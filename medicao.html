@@ -799,14 +799,25 @@ function lerPagina(linhas, pagina) {
   const resultado = [];
   const toks = linhas.flatMap(l => l.t);
   const acima = (lista, y) => lista.filter(t => t.y > y).sort((a, b) => a.y - b.y)[0];
-  const cabs = linhas.filter(l => l.t.filter(t => t.s === 'DATA').length >= 2 && l.t.filter(t => t.s === 'L').length >= 2);
+  // Cabeçalho da tabela de medidas. Caderno padrão: CONTRAMARCO (L/H/DATA) + ESQUADRIAS (L/H/DATA).
+  // Caderno só de esquadrias (título "MEDIÇÃO DE ESQUADRIAS", sem contramarco; ex. O.S. 8106 do Cristiano):
+  // UMA tabela só, TIPO/QTDE/L/H/DATA/LOCALIZAÇÃO. Aí unica = 'es' (ou 'cm' se o título for só de contramarcos).
+  const conta = (l, s) => l.t.filter(t => t.s === s).length;
+  const cabs = linhas.filter(l => (conta(l, 'DATA') >= 2 && conta(l, 'L') >= 2) ||
+    (conta(l, 'DATA') === 1 && conta(l, 'L') === 1 && conta(l, 'H') === 1 && l.t.some(t => t.s.startsWith('LOCALIZA'))));
+  const soCm = toks.some(t => /^MEDI[ÇC][ÃA]O DE CONTRAMARCOS$/i.test(t.s));
   const trats = toks.filter(t => t.s.startsWith('TRATAMENTO'));
   const obsToks = toks.filter(t => t.s.startsWith('OBS'));
 
   cabs.forEach((cab, k) => {
     const Ls = cab.t.filter(t => t.s === 'L'), Hs = cab.t.filter(t => t.s === 'H'), Ds = cab.t.filter(t => t.s === 'DATA');
-    const cols = { cmL: Ls[0].cx, cmH: Hs[0].cx, cmD: Ds[0].cx, esL: Ls[1].cx, esH: Hs[1].cx, esD: Ds[1].cx };
-    const xTipoMax = cols.cmL - 40;
+    let cols;
+    if (Ds.length >= 2) cols = { cmL: Ls[0].cx, cmH: Hs[0].cx, cmD: Ds[0].cx, esL: Ls[1].cx, esH: Hs[1].cx, esD: Ds[1].cx };
+    else {
+      const u = soCm ? 'cm' : 'es', locT = cab.t.find(t => t.s.startsWith('LOCALIZA'));
+      cols = { unica: u, [u + 'L']: Ls[0].cx, [u + 'H']: Hs[0].cx, [u + 'D']: Ds[0].cx, locX0: Ds[0].cx + 40, locCx: locT.cx };
+    }
+    const xTipoMax = Ls[0].cx - 40;
     const yFim = k + 1 < cabs.length ? cabs[k + 1].y + 60 : -1;
     const naFaixa = t => t.y < cab.y - 4 && t.y > yFim;
 
@@ -822,7 +833,7 @@ function lerPagina(linhas, pagina) {
       const nums = daLinha.filter(t => ehNumero(t.s) && Math.abs(t.y - tp.y) < 1.5).sort((a, b) => a.x - b.x);
       const datas = daLinha.filter(t => ehData(t.s)).sort((a, b) => a.x - b.x);
       if (nums.length >= 3) {
-        const loc = daLinha.filter(t => !ehNumero(t.s) && !ehData(t.s) && t.cx > cols.cmD + 30 && t.cx < cols.esL - 25).map(t => t.s).join(' ');
+        const loc = daLinha.filter(t => !ehNumero(t.s) && !ehData(t.s) && (cols.unica ? t.cx > cols.locX0 : (t.cx > cols.cmD + 30 && t.cx < cols.esL - 25))).map(t => t.s).join(' ');
         atual = {
           pagina, tipo: tp.s, qtde: +nums[0].s, prevL: nums[1].s, prevH: nums[2].s, loc, desc, cols, unidades: [], sec: {},
           obsPos: obsTok ? { x: obsTok.x + obsTok.w + 4, y: obsTok.y } : null
@@ -881,6 +892,13 @@ async function lerEstrutura(bytes) {
   return r;
 }
 
+// 'es' | 'cm' quando o caderno tem UMA tabela de medida só (sem contramarco, ou só contramarco); senão null.
+function unicaDoCaderno() {
+  if (obra.nova || !itensLidos.length) return null;
+  const u = itensLidos[0].cols && itensLidos[0].cols.unica;
+  return u && itensLidos.every(it => it.cols && it.cols.unica === u) ? u : null;
+}
+
 async function abrirPdf(file) {
   status('Lendo o caderno...');
   nomeArquivo = file.name;
@@ -890,6 +908,7 @@ async function abrirPdf(file) {
   pdfDoc = est.pdf; itensLidos = est.itens; itens = separarUnidades(est.itens); obra = est.obra; assinatura = est.assinatura;
   medidas = {}; obs = {}; flags = {}; escopo = null; anexos = []; ordemIds = []; extras = []; assin = {}; ativo = null;
   carregarSalvo();
+  if (unicaDoCaderno()) escopo = unicaDoCaderno(); // caderno só de esquadrias: não há o que escolher
   migrarUnidades();
   aplicarOrdemSalva();
   // Template em branco por O.S.: na 1ª vez guarda o PDF aberto; depois sempre gera a partir dele
@@ -899,7 +918,8 @@ async function abrirPdf(file) {
   if (tpl && tpl.bytes) { pdfBytes = tpl.bytes instanceof Uint8Array ? tpl.bytes : new Uint8Array(tpl.bytes); if (tpl.nome) nomeArquivo = tpl.nome; }
   else { idbSet(tplKey, { bytes: pdfBytes.slice(), nome: nomeArquivo }); }
   // o último caderno aberto vira o MODELO de layout da "Medição de nova obra"
-  if (itens.length) idbSet('molde_ultimo', { bytes: pdfBytes.slice(), nome: nomeArquivo });
+  // (caderno de tabela única — só esquadrias — não vira modelo: a obra nova precisa das duas tabelas)
+  if (itens.length && !unicaDoCaderno()) idbSet('molde_ultimo', { bytes: pdfBytes.slice(), nome: nomeArquivo });
   const nUn = itens.reduce((s, i) => s + i.unidades.length, 0);
   status(`${itens.length} itens e ${nUn} unidades.`);
   log('Itens lidos: ' + itens.map(i => i.tipo).join(', '));
@@ -1014,7 +1034,7 @@ function desenharTudo() {
     (obra.nova ? '<button id="btnEditarObra" class="sec">✎ Dados da obra</button>' : '');
   if (obra.nova) $('btnEditarObra').onclick = () => abrirNovaObra(obra);
   $('btnGerar').textContent = obra.nova ? (MODO === 'orc' ? 'Gerar medição comercial' : 'Gerar caderno') : 'Gerar PDF preenchido';
-  $('escopoBar').style.display = tem ? 'block' : 'none';
+  $('escopoBar').style.display = tem && !unicaDoCaderno() ? 'block' : 'none';
   $('acoesFim2').style.display = tem ? 'flex' : 'none';
   $('btnReordenar').style.display = (tem && itens.length > 1) ? 'block' : 'none';
   desenharAnexos();
@@ -2360,12 +2380,13 @@ async function gerarPdf() {
         const m = menor(lista);
         const outras = lista.filter((v, k) => k !== lista.indexOf(m));
         const cx = geo.cols[c];
+        if (cx == null) continue; // caderno de tabela única: esse campo não existe no quadro
         centro(pg, String(m), negrito, 9, cx, un.y + dy + (outras.length ? 2.5 : 0), azul);
         if (outras.length) centro(pg, outras.join(' / '), fonte, 4.5, cx, un.y + dy - 3.5, cinza);
         algum[c.slice(0, 2)] = true;
       }
       un.datas.forEach((d, k) => {
-        if (!(k === 0 ? algum.cm : algum.es)) return;
+        if (!(geo.cols.unica ? algum[geo.cols.unica] : k === 0 ? algum.cm : algum.es)) return;
         pg.drawRectangle({ x: d.x - 1, y: d.y + dy - 2, width: d.w + 2, height: d.h + 3, color: rgb(1, 1, 1) });
         centro(pg, hoje, fonte, 7, d.x + d.w / 2, d.y + dy, azul);
       });
@@ -2549,7 +2570,7 @@ async function gerarPdfOrcamento(lista) {
   const capaNum = T[0].filter(t => ehNumPag(t.s));
   const capaTir = limparPagina(dCapa, dCapa.getPage(0), (x, y) => perto(capaTitT, x, y) || perto(capaNum, x, y));
   const cabT = T[hp].filter(t => t.y > it0top);
-  const cabTitT = cabT.filter(t => /^(RELAÇÃO DE ITENS PARA|MEDIÇÃO DE ESQUADRIAS E CONTRAMARCOS)$/i.test(t.s.trim()));
+  const cabTitT = cabT.filter(t => /^(RELAÇÃO DE ITENS PARA|MEDIÇÃO DE ESQUADRIAS E CONTRAMARCOS|MEDIÇÃO DE ESQUADRIAS|MEDIÇÃO DE CONTRAMARCOS)$/i.test(t.s.trim()));
   const cabNum = cabT.filter(t => ehNumPag(t.s));
   const cabTir = limparPagina(dCab, dCab.getPage(hp), (x, y) => y <= it0top || perto(cabTitT, x, y) || perto(cabNum, x, y), (e, f) => f < it0top);
 
@@ -2635,7 +2656,7 @@ async function carimbarExtra(K, pg, slot, ex, idx, n) {
   const linhas = uT ? Array.from({ length: Math.max(1, n || 1) }, (_, k) => ({ y: uT.y - k * 19.84, datas: uT.datas.map(d => ({ ...d, y: d.y - k * 19.84 })) })) : [];
   const tipo = ((ex.campos && ex.campos.tipo) || tipoPadrao(idx || 0)).slice(0, 12); // editável; padrão ADC-NN (CXNN em obra nova)
   const lado = sec['LADO DE ABERTURA'], tipoT = sec['TIPO DE TRILHO'] || { x: 18.8, y: lado.y - 61 };
-  const c = ex.campos || {}, esc = ex.escopo || escopo;
+  const c = ex.campos || {}, esc = cols.unica || ex.escopo || escopo; // tabela única: a medida vai na única tabela
   // máscaras: apaga o texto do orçamento do molde
   pg.drawRectangle({ x: 167, y: lado.y + 11, width: 416, height: 62, color: branco }); // descrição/tratamento/vidros
   const cqX = 10, cqX1 = lado.x - 6, cqYb = tipoT.y + 8, cqYt = lado.y + 71;
@@ -2652,11 +2673,8 @@ async function carimbarExtra(K, pg, slot, ex, idx, n) {
     const limpa = (x1, x2, y) => pg.drawRectangle({ x: x1, y: y - 3, width: x2 - x1, height: 11, color: branco });
     limpa(33, 78, budgetY);                        // TIPO
     limpa(88, 108, budgetY);                       // QTDE
-    limpa(cols.cmL - 15, cols.cmL + 15, budgetY);  // previsto contramarco L
-    limpa(cols.cmH - 15, cols.cmH + 15, budgetY);  // previsto contramarco H
-    limpa(262, cols.esL - 26, budgetY);            // LOCALIZAÇÃO
-    limpa(cols.esL - 15, cols.esL + 15, budgetY);  // previsto esquadria L
-    limpa(cols.esH - 15, cols.esH + 15, budgetY);  // previsto esquadria H
+    for (const k of ['cmL', 'cmH', 'esL', 'esH']) if (cols[k] != null) limpa(cols[k] - 15, cols[k] + 15, budgetY); // previstos
+    if (cols.unica) limpa(cols.locX0, 575, budgetY); else limpa(262, cols.esL - 26, budgetY); // LOCALIZAÇÃO
     for (const u of linhas) limpa(33, 78, u.y);    // eco do tipo (CXxx) nas linhas de medida
   }
   // rótulo no topo da peça
@@ -2703,7 +2721,7 @@ async function carimbarExtra(K, pg, slot, ex, idx, n) {
     if (c.A && (esc === 'es' || esc === 'ambos')) centro(pg, String(c.A), negrito, 9, cols.esH, un0.y, azul);
     centro(pg, tipo, fonte, 8, 55.5, un0.y, preto);  // eco do tipo na linha de medida (como no caderno)
     un0.datas.forEach((d, k) => {
-      const mostra = k === 0 ? (esc === 'cm' || esc === 'ambos') : (esc === 'es' || esc === 'ambos');
+      const mostra = cols.unica ? true : k === 0 ? (esc === 'cm' || esc === 'ambos') : (esc === 'es' || esc === 'ambos');
       if (!mostra) return;
       pg.drawRectangle({ x: d.x - 1, y: d.y - 2, width: d.w + 2, height: d.h + 3, color: branco });
       centro(pg, hoje, fonte, 7, d.x + d.w / 2, d.y, azul);
@@ -2718,7 +2736,7 @@ async function carimbarExtra(K, pg, slot, ex, idx, n) {
     if (c.A && (esc === 'cm' || esc === 'ambos')) centro(pg, String(c.A), fonte, 8, cols.cmH, budgetY, preto);
     if (c.L && (esc === 'es' || esc === 'ambos')) centro(pg, String(c.L), fonte, 8, cols.esL, budgetY, preto);
     if (c.A && (esc === 'es' || esc === 'ambos')) centro(pg, String(c.A), fonte, 8, cols.esH, budgetY, preto);
-    if (c.loc) centro(pg, String(c.loc).slice(0, 40), fonte, 7, (262 + cols.esL - 26) / 2, budgetY, preto);
+    if (c.loc) centro(pg, String(c.loc).slice(0, 40), fonte, 7, cols.unica ? cols.locCx : (262 + cols.esL - 26) / 2, budgetY, preto);
   }
   // OBS
   if (c.obs && slot.obsPos) pg.drawText(String(c.obs).replace(/\s+/g, ' ').slice(0, 95), { x: slot.obsPos.x, y: slot.obsPos.y, size: 8, font: fonte, color: azul });
